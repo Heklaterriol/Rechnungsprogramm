@@ -55,8 +55,10 @@ in „Programme“ kopieren – die `.app` enthält eine Kopie des Programms.
 2. **Kunden:** Name, Adresse, Land, Stundensatz.
 3. **Posten:** `+ Arbeit` (Datum, Beschreibung, Minuten), `+ Pauschale` (fester Betrag,
    erscheint als „pauschal“) und `+ Auslagen` (eigene Liste unter den Leistungen).
-4. **Rechnungen → + Neue Rechnung:** Kunde, Nummer, MwSt., Template wählen, Posten per
+4. **Rechnungen → + Neue Rechnung:** Kunde, Nummer, MwSt., Template wählen, optional eine
+   **Bemerkung** (erscheint auf der Rechnung vor „Bitte überweisen Sie …“), Posten per
    Checkbox auswählen → *Rechnung erstellen & PDF*. Die Posten gelten danach als abgerechnet.
+   Werden nur Auslagen abgerechnet, entfällt die Tabelle mit den Leistungen.
 5. **Rechnungen:** PDF öffnen, als bezahlt markieren, stornieren (Posten werden wieder offen;
    das Storno-PDF mit Vermerk lässt sich jederzeit erneut erzeugen: erneut auf *Stornieren*
    klicken).
@@ -86,14 +88,28 @@ Platzhalter stehen in doppelten geschweiften Klammern, z. B. `{{kunde_name}}`.
 
 | Gruppe | Platzhalter |
 |---|---|
-| Rechnung | `rechnung_nummer` `rechnung_datum` `waehrung` `gesamt_stunden` `gesamt_netto` `mwst_prozent` `mwst_betrag` `gesamt_brutto` `leistungen_netto` `auslagen_summe` |
+| Rechnung | `rechnung_nummer` `rechnung_datum` `waehrung` `gesamt_stunden` `gesamt_netto` `mwst_prozent` `mwst_betrag` `gesamt_brutto` `leistungen_netto` `auslagen_summe` `bemerkung` |
 | Tabellenzeilen | `leistungen` (Datum, Beschreibung, Dauer, Satz, Betrag), `auslagen` (Datum, Beschreibung, Betrag) – gehören in ein `<tbody>` |
 | Kunde | `kunde_name` `kunde_firma` `kunde_adresse` `kunde_plz` `kunde_ort` `kunde_land` `kunde_email` `kunde_stundensatz` |
 | Absender | `absender_name` `absender_firma` `absender_adresse` `absender_plz` `absender_ort` `absender_land` `absender_email` `absender_iban` `absender_bic` `absender_steuernr` |
 
-Bedingte Teile: ein Block, der nur bei Auslagen erscheint, steht zwischen
-`{{#hat_auslagen}}` und `{{/hat_auslagen}}`; der Storno-Banner zwischen `{{#storniert}}` und
-`{{/storniert}}`. Mit `{{^hat_auslagen}} … {{/hat_auslagen}}` erscheint ein Block nur *ohne* Auslagen.
+Bedingte Teile: ein Block steht zwischen `{{#name}}` und `{{/name}}` und erscheint nur, wenn die
+Bedingung zutrifft:
+
+| Bedingung | trifft zu, wenn … |
+|---|---|
+| `hat_auslagen` | Auslagen abgerechnet werden |
+| `hat_leistungen` | Arbeiten oder Pauschalen abgerechnet werden |
+| `hat_bemerkung` | eine Bemerkung eingegeben wurde |
+| `storniert` | die Rechnung storniert ist (Storno-Banner) |
+
+Mit `{{^hat_auslagen}} … {{/hat_auslagen}}` erscheint ein Block nur *ohne* Auslagen.
+
+**Eigene Templates ohne diese Bausteine** funktionieren trotzdem: Gibt es keine Leistungen, wird
+die Tabelle mit `{{leistungen}}` samt Überschrift und den Zeilen „Gesamtzeit“ / „Leistungen netto“
+automatisch weggelassen. Eine Bemerkung wird automatisch vor dem Absatz „Bitte überweisen …“
+eingefügt. Wer die Stelle selbst bestimmen will, setzt `{{bemerkung}}` (am besten innerhalb von
+`{{#hat_bemerkung}} … {{/hat_bemerkung}}`) – dann greift die Automatik nicht.
 
 ### Unterstütztes HTML/CSS
 
