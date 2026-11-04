@@ -91,7 +91,8 @@ def db_init():
             wechselkurs     REAL,
             wechsel_waehrung TEXT,
             template        TEXT,
-            snapshot        TEXT
+            snapshot        TEXT,
+            bemerkung       TEXT
         );
         CREATE TABLE IF NOT EXISTS einstellungen (
             schluessel TEXT PRIMARY KEY,
@@ -137,6 +138,7 @@ def db_init():
             ("wechsel_waehrung", "TEXT"),
             ("template",         "TEXT"),
             ("snapshot",         "TEXT"),
+            ("bemerkung",        "TEXT"),
         ]:
             if col not in rcols:
                 conn.execute(
@@ -409,7 +411,8 @@ STANDARD_TEMPLATE = """\
   ==================
   Platzhalter stehen in doppelten geschweiften Klammern (die komplette Liste
   steht unter Einstellungen > Templates). Teile, die nur bei Bedarf erscheinen,
-  werden mit  #hat_auslagen  bzw.  #storniert  als Block markiert (siehe unten).
+  werden mit  #hat_auslagen, #hat_leistungen, #hat_bemerkung  bzw.  #storniert  als Block
+  markiert (siehe unten).
 
   Tipps zum Anpassen:
   - Farben, Schriftgroessen, Abstaende: im style-Block unten aendern.
@@ -444,6 +447,7 @@ STANDARD_TEMPLATE = """\
   tr.gesamt td { font-weight: bold; font-size: 11pt; border-top: 0.8pt solid #333333;
                  border-bottom: 0.8pt solid #333333; padding-top: 4pt; padding-bottom: 4pt; }
 
+  .bemerkung { margin-top: 16pt; }
   .zahlung { margin-top: 22pt; }
   footer { font-size: 7.5pt; color: #777777; border-top: 0.5pt solid #cccccc; padding-top: 5pt; }
 </style>
@@ -476,6 +480,7 @@ STANDARD_TEMPLATE = """\
 <p>Sehr geehrte Damen und Herren,<br>
 ich erlaube mir, folgende Leistungen in Rechnung zu stellen:</p>
 
+{{#hat_leistungen}}
 <h2>Erbrachte Leistungen</h2>
 <table class="pos">
   <thead>
@@ -491,6 +496,7 @@ ich erlaube mir, folgende Leistungen in Rechnung zu stellen:</p>
     {{leistungen}}
   </tbody>
 </table>
+{{/hat_leistungen}}
 
 {{#hat_auslagen}}
 <h2>Auslagen</h2>
@@ -509,13 +515,19 @@ ich erlaube mir, folgende Leistungen in Rechnung zu stellen:</p>
 {{/hat_auslagen}}
 
 <table class="summen" align="right">
+  {{#hat_leistungen}}
   <tr><td>Gesamtzeit:</td><td style="text-align:right"><strong>{{gesamt_stunden}}</strong></td></tr>
   <tr><td>Leistungen netto:</td><td style="text-align:right">{{leistungen_netto}}&nbsp;{{waehrung}}</td></tr>
+  {{/hat_leistungen}}
   {{#hat_auslagen}}<tr><td>Auslagen:</td><td style="text-align:right">{{auslagen_summe}}&nbsp;{{waehrung}}</td></tr>{{/hat_auslagen}}
   <tr><td>Nettobetrag:</td><td style="text-align:right">{{gesamt_netto}}&nbsp;{{waehrung}}</td></tr>
   <tr><td>MwSt. {{mwst_prozent}}&nbsp;%:</td><td style="text-align:right">{{mwst_betrag}}&nbsp;{{waehrung}}</td></tr>
   <tr class="gesamt"><td>Gesamtbetrag:</td><td style="text-align:right">{{gesamt_brutto}}&nbsp;{{waehrung}}</td></tr>
 </table>
+
+{{#hat_bemerkung}}
+<p class="bemerkung">{{bemerkung}}</p>
+{{/hat_bemerkung}}
 
 <div class="zahlung">
   <p>Bitte überweisen Sie den Betrag von <strong>{{gesamt_brutto}}&nbsp;{{waehrung}}</strong>
@@ -1349,11 +1361,15 @@ def _baue_tags(r, k, absender, posten, waehrung, ist_storniert):
     mwst_b = netto * mwst_p / 100.0
     brutto = netto + mwst_b
     ab = absender or {}
+    bem = (r["bemerkung"] or "").strip() if "bemerkung" in r.keys() else ""
 
     tags = {
         # Bedingungen
         "storniert":         bool(ist_storniert),
         "hat_auslagen":      bool(auslagen),
+        "hat_leistungen":    bool(leistungen),
+        "hat_bemerkung":     bool(bem),
+        "bemerkung":         bem,
         # Rechnung
         "rechnung_nummer":   r["nummer"],
         "rechnung_datum":    _datum_de(r["datum"]),
@@ -1408,7 +1424,9 @@ def beispiel_tags(storniert=False):
              "adresse": "Hauptstraße 12", "plz": "8001", "ort": "Zürich",
              "land": "Schweiz", "email": "max@mustermann.example",
              "stundensatz": 95.0}
-    rechnung = {"nummer": "RE-VORSCHAU", "datum": heute, "mwst_prozent": 19.0}
+    rechnung = {"nummer": "RE-VORSCHAU", "datum": heute, "mwst_prozent": 19.0,
+                "bemerkung": "Vielen Dank für den Auftrag. Die Leistungen wurden "
+                             "wie besprochen erbracht."}
     posten = [
         {"typ": "arbeit", "datum": heute, "dauer_min": 90, "betrag": 0,
          "beschreibung": "Beratungsgespräch und Konzept"},
@@ -1447,6 +1465,55 @@ def _snapshot_speichern(conn, rid):
                  (json.dumps(snap, ensure_ascii=False), rid))
 
 
+def _leistungen_tabelle_entfernen(html):
+    """Entfernt die Tabelle mit {{leistungen}} samt direkt davor stehender
+    Überschrift."""
+    m = re.search(r"\{\{\s*leistungen\s*\}\}", html)
+    if not m:
+        return html
+    tabellen = list(re.finditer(r"<table\b", html[:m.start()], re.I))
+    if not tabellen:
+        return html
+    start = tabellen[-1].start()
+    if re.search(r"</table\s*>", html[start:m.start()], re.I):
+        return html                      # Platzhalter liegt nicht in dieser Tabelle
+    ende = re.search(r"</table\s*>", html[m.end():], re.I)
+    if not ende:
+        return html
+    end = m.end() + ende.end()
+    mh = re.search(r"<h([1-6])\b[^>]*>(?:(?!</h\1\s*>).)*</h\1\s*>\s*$",
+                   html[:start], re.I | re.S)
+    if mh:
+        start = mh.start()
+    return html[:start] + html[end:]
+
+
+def _leistungen_ausblenden(html):
+    """Für Templates ohne eigenen Baustein hat_leistungen: Leistungs-Tabelle samt
+    Überschrift sowie die Summenzeilen 'Gesamtzeit' / 'Leistungen netto' entfernen."""
+    html = _leistungen_tabelle_entfernen(html)
+    return re.sub(r"<tr\b[^>]*>(?:(?!</tr\s*>).)*?"
+                  r"\{\{\s*(?:gesamt_stunden|leistungen_netto)\s*\}\}"
+                  r"(?:(?!</tr\s*>).)*</tr\s*>[ \t]*\n?", "", html, flags=re.I | re.S)
+
+
+def _bemerkung_einfuegen(html):
+    """Setzt die Bemerkung vor den Absatz 'Bitte überweisen …' (für Templates
+    ohne eigenen Platzhalter bemerkung)."""
+    block = '<p class="bemerkung">{{bemerkung}}</p>\n'
+    m = re.search(r"Bitte\s+überweisen", html, re.I)
+    if m:
+        ps = list(re.finditer(r"<p\b", html[:m.start()], re.I))
+        if ps and not re.search(r"</p\s*>", html[ps[-1].start():m.start()], re.I):
+            pos = ps[-1].start()
+        else:
+            pos = m.start()
+    else:
+        bodies = list(re.finditer(r"</body\s*>", html, re.I))
+        pos = bodies[-1].start() if bodies else len(html)
+    return html[:pos] + block + html[pos:]
+
+
 def _render_template_pdf(tmpl_name, tags, raw, pdf_pfad, titel="", parent=None):
     """Template laden, Platzhalter füllen, PDF schreiben.  True bei Erfolg.
     Fehler im eigenen Template führen zum eingebauten Standard-Layout
@@ -1466,6 +1533,14 @@ def _render_template_pdf(tmpl_name, tags, raw, pdf_pfad, titel="", parent=None):
             f"Template '{tmpl_name}' konnte nicht gelesen werden:\n{e}",
             parent=parent)
         return False
+
+    # Templates ohne die neuen Bausteine trotzdem sinnvoll behandeln
+    if (not tags.get("hat_leistungen", True)
+            and not re.search(r"\{\{\s*[#^]\s*hat_leistungen", html)):
+        html = _leistungen_ausblenden(html)
+    if (tags.get("hat_bemerkung")
+            and not re.search(r"\{\{\s*[#^]?\s*(?:hat_)?bemerkung\s*\}\}", html)):
+        html = _bemerkung_einfuegen(html)
 
     gefuellt = fill_template(html, tags, raw)
     offen    = unresolved_tags(gefuellt)
@@ -1730,6 +1805,14 @@ class RechnungErstellenDialog(ctk.CTkToplevel):
         kopf_zeile(kf, "Template:", lambda p: ctk.CTkOptionMenu(
             p, variable=self.tmpl_var, values=tmpls, width=300))
 
+        # Bemerkung (optional): erscheint auf der Rechnung vor "Bitte überweisen …"
+        br_ = ctk.CTkFrame(kf, fg_color="transparent")
+        br_.pack(fill="x", padx=12, pady=(3, 8))
+        ctk.CTkLabel(br_, text="Bemerkung:", width=130, anchor="w").pack(
+            side="left", anchor="n", pady=(4, 0))
+        self.bem_box = ctk.CTkTextbox(br_, height=56)
+        self.bem_box.pack(side="left", fill="x", expand=True)
+
         # Label-Zeile über Postenliste
         lf = ctk.CTkFrame(self, fg_color="transparent")
         lf.grid(row=2, column=0, sticky="ew", padx=20, pady=(4,2))
@@ -1849,6 +1932,8 @@ class RechnungErstellenDialog(ctk.CTkToplevel):
         self._summe()
         netto = getattr(self, "_netto", 0.0)
 
+        bemerkung = self.bem_box.get("0.0", "end-1c").strip()
+
         # Wechselkurs im Hintergrund holen (blockiert UI nicht)
         waehrung    = hole_waehrung()
         wk_waehrung = hole_einstellung("wechsel_waehrung", "")
@@ -1867,10 +1952,11 @@ class RechnungErstellenDialog(ctk.CTkToplevel):
             with db_connect() as conn:
                 conn.execute(
                     "INSERT INTO rechnungen(nummer,kunde_id,datum,betrag_netto,"
-                    "mwst_prozent,wechselkurs,wechsel_waehrung,template)"
-                    " VALUES(?,?,?,?,?,?,?,?)",
+                    "mwst_prozent,wechselkurs,wechsel_waehrung,template,bemerkung)"
+                    " VALUES(?,?,?,?,?,?,?,?,?)",
                     (nummer,kid,str(date.today()),netto,mwst,
-                     wechselkurs,wk_waehrung or None,self.tmpl_var.get()))
+                     wechselkurs,wk_waehrung or None,self.tmpl_var.get(),
+                     bemerkung or None))
                 rid = conn.execute(
                     "SELECT id FROM rechnungen WHERE nummer=?",(nummer,)
                 ).fetchone()["id"]
@@ -2216,13 +2302,13 @@ class EinstellungsSeite(ctk.CTkFrame):
         ctk.CTkLabel(sf,
             text="Platzhalter:  {{rechnung_nummer}} {{rechnung_datum}} {{waehrung}} {{gesamt_stunden}}\n"
                  "{{leistungen}} {{auslagen}} (fertige Tabellenzeilen)   {{leistungen_netto}} {{auslagen_summe}}\n"
-                 "{{gesamt_netto}} {{mwst_prozent}} {{mwst_betrag}} {{gesamt_brutto}}\n"
+                 "{{gesamt_netto}} {{mwst_prozent}} {{mwst_betrag}} {{gesamt_brutto}} {{bemerkung}}\n"
                  "{{kunde_name}} {{kunde_firma}} {{kunde_adresse}} {{kunde_plz}} {{kunde_ort}} "
                  "{{kunde_land}} {{kunde_email}} {{kunde_stundensatz}}\n"
                  "{{absender_name}} {{absender_firma}} {{absender_adresse}} {{absender_plz}} "
                  "{{absender_ort}} {{absender_land}} {{absender_email}} {{absender_iban}} "
                  "{{absender_bic}} {{absender_steuernr}}\n"
-                 "Bedingte Teile:  {{#hat_auslagen}} … {{/hat_auslagen}}    {{#storniert}} … {{/storniert}}\n"
+                 "Bedingte Teile:  {{#hat_auslagen}} … {{/hat_auslagen}}   {{#hat_leistungen}} …   {{#hat_bemerkung}} …   {{#storniert}} … {{/storniert}}\n"
                  "Unterstütztes HTML/CSS und weitere Tipps: siehe LIES_MICH.md, Abschnitt „Templates“.",
             text_color="gray", font=ctk.CTkFont(size=11),
             justify="left", wraplength=560).pack(fill="x", padx=4, pady=(4,8))
