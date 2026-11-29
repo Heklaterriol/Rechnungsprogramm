@@ -7,6 +7,7 @@ Gehört dazu: html_pdf.py (muss im selben Ordner liegen)
 """
 
 import customtkinter as ctk
+import tkinter
 import sqlite3, os, shutil, subprocess, json, re, urllib.request
 from datetime import date, datetime
 from html import escape as _esc
@@ -562,46 +563,223 @@ def _erstelle_standard_template(sichern=False):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Tabellen-Widget  –  grid-basiert für saubere Spaltenausrichtung
+# Tabellen-Widget  –  Spalten per Maus in der Breite verschiebbar
 # ══════════════════════════════════════════════════════════════════════════════
 class TabelleWidget(ctk.CTkScrollableFrame):
+    """Liste mit verschiebbaren Spaltenrändern (wie in Excel): In der Titelzeile den
+    Rand zwischen zwei Spalten mit der Maus ziehen.  Doppelklick auf den Rand setzt
+    die Standardbreiten zurück.  Die Breiten werden je Liste gespeichert und wachsen
+    bzw. schrumpfen mit dem Fenster mit."""
+    MIN_W   = 44      # kleinste Spaltenbreite (px)
+    AKT_W   = 98      # Breite einer Aktions-Spalte (Button 86 px + Rand 8 px + Reserve)
+    GRIFF_W = 8       # Breite der Greifzone am Spaltenrand (px)
+    _cursor_name = None
+
     def __init__(self, parent, cols, headers,
-                 on_doppelklick=None, aktionen=None):
+                 on_doppelklick=None, aktionen=None, name=None, gewichte=None):
         super().__init__(parent)
         self.cols           = cols
         self.headers        = headers
         self.on_doppelklick = on_doppelklick
         self.aktionen       = aktionen or []
+        self.name           = name
         self._n_cols        = len(headers)
-        self._n_akt         = len(aktionen or [])
-        # Alle Inhaltsspalten gleich gewichtet, Aktionsspalten fest
-        for i in range(self._n_cols):
-            self.columnconfigure(i, weight=1, uniform="col")
-        for i, (lbl, _) in enumerate(self.aktionen):
-            self.columnconfigure(self._n_cols + i, weight=0,
-                                 minsize=92)
-        self._zeilen_count = 0
-        self._header_row()
+        self._n_akt         = len(self.aktionen)
+        self._sp            = self._n_cols          # Füller-Spalte (nimmt freien Platz auf)
+        self._a0            = self._n_cols + 1      # erste Aktions-Spalte
+        self._zeilen_count  = 0
+        self._letzte_breite = 0
+        self._breiten             = None                  # Breiten in px (nach dem ersten Layout)
+        self._drag          = None
+        # Standardbreiten: Verhältnis der Spalten zueinander (z. B. Beschreibung breiter)
+        g = (list(gewichte) if gewichte and len(gewichte) == self._n_cols
+             else [1.0] * self._n_cols)
+        self._std = [x / sum(g) for x in g]
+        # aktuelle Breiten als Anteil der verfügbaren Breite (Summe <= 1)
+        self._frac = self._lade_anteile() or list(self._std)
 
+        for i in range(self._n_cols):
+            self.columnconfigure(i, weight=0, minsize=self.MIN_W)
+        self.columnconfigure(self._sp, weight=1, minsize=0)
+        for j in range(self._n_akt):
+            self.columnconfigure(self._a0 + j, weight=0, minsize=self.AKT_W)
+        self._header_row()
+        self.bind("<Configure>", self._on_configure, add="+")
+
+    # ── Hilfen ────────────────────────────────────────────────────────────────
+    def _pad(self, col):
+        """1 px Abstand links der ersten und rechts der letzten Spalte."""
+        letzte = self._a0 + self._n_akt - 1 if self._n_akt else self._sp
+        return (1 if col == 0 else 0, 1 if col == letzte else 0)
+
+    @staticmethod
+    def _zelle_fixieren(lbl):
+        """Zelle darf die Spalte nicht verbreitern (langer Text wird abgeschnitten)."""
+        lbl.grid_propagate(False)
+        return lbl
+
+    def _verfuegbar(self):
+        """Breite (px) für Datenspalten + Füller.  Ein paar Pixel Reserve verhindern,
+        dass Rundung die Zeile breiter als die Liste macht (Tk quetscht sonst Buttons)."""
+        return max(self._letzte_breite - self._n_akt * self.AKT_W - 6,
+                   self._n_cols * self.MIN_W)
+
+    def _cursor(self):
+        if TabelleWidget._cursor_name is None:
+            TabelleWidget._cursor_name = ""
+            for n in ("resizeleftright", "sb_h_double_arrow", "size_we"):
+                try:
+                    tkinter.Frame(self, cursor=n).destroy()
+                    TabelleWidget._cursor_name = n
+                    break
+                except tkinter.TclError:
+                    continue
+        return TabelleWidget._cursor_name
+
+    # ── Speichern / Laden der Breiten ─────────────────────────────────────────
+    def _key(self):
+        return f"spalten_{self.name}_{self._n_cols}" if self.name else None
+
+    def _lade_anteile(self):
+        k = self._key()
+        if not k:
+            return None
+        try:
+            v = json.loads(hole_einstellung(k, "") or "null")
+        except Exception:
+            return None
+        if (isinstance(v, list) and len(v) == self._n_cols
+                and all(isinstance(x, (int, float)) and x > 0 for x in v)):
+            total = sum(v)
+            return [x / total for x in v] if total > 1.0 else list(v)
+        return None
+
+    def _speichere_anteile(self):
+        k = self._key()
+        if k:
+            setze_einstellung(k, json.dumps([round(f, 4) for f in self._frac]))
+
+    # ── Layout ────────────────────────────────────────────────────────────────
+    def _on_configure(self, event):
+        if event.widget is not self:
+            return
+        if self._breiten is not None and abs(event.width - self._letzte_breite) < 1:
+            return
+        self._letzte_breite = event.width
+        self._anwenden()
+
+    def _anwenden(self):
+        """Breiten aus den Anteilen berechnen.  Schmale Spalten behalten ihre
+        Mindestbreite; den Mehrbedarf tragen die breiteren Spalten, damit die
+        Summe nie über den Rand der Liste hinausgeht."""
+        avail = self._verfuegbar()
+        w = [f * avail for f in self._frac]
+        for _ in range(len(w) + 1):
+            klein = [i for i, x in enumerate(w) if x < self.MIN_W]
+            if not klein:
+                break
+            mehr = sum(self.MIN_W - w[i] for i in klein)
+            for i in klein:
+                w[i] = float(self.MIN_W)
+            gross = [i for i, x in enumerate(w) if x > self.MIN_W]
+            rest = sum(w[i] - self.MIN_W for i in gross)
+            if rest <= 0:
+                break
+            faktor = max(0.0, 1.0 - mehr / rest)
+            for i in gross:
+                w[i] = self.MIN_W + (w[i] - self.MIN_W) * faktor
+        self._breiten = w
+        self._setze_spalten()
+
+    def _setze_spalten(self):
+        for i, w in enumerate(self._breiten):
+            self.columnconfigure(i, minsize=int(round(w)))
+
+    # ── Spaltenränder ziehen ──────────────────────────────────────────────────
+    def _griff(self, lbl, i):
+        g = tkinter.Frame(lbl, width=self.GRIFF_W, bd=0, highlightthickness=0,
+                          bg=self._griff_farbe(False), cursor=self._cursor())
+        g.place(relx=1.0, rely=0.0, relheight=1.0, anchor="ne")
+        g.lift()
+        g.bind("<Enter>", lambda e, g=g: g.configure(bg=self._griff_farbe(True)))
+        g.bind("<Leave>", lambda e, g=g: g.configure(bg=self._griff_farbe(False)))
+        g.bind("<ButtonPress-1>", lambda e, i=i: self._drag_start(e, i))
+        g.bind("<B1-Motion>", self._drag_move)
+        g.bind("<ButtonRelease-1>", self._drag_end)
+        g.bind("<Double-Button-1>", lambda e: self._standardbreiten())
+
+    @staticmethod
+    def _griff_farbe(aktiv):
+        hell = ctk.get_appearance_mode() == "Light"
+        if aktiv:
+            return "gray60" if hell else "gray50"
+        return "gray80" if hell else "gray25"        # wie die Titelzeile (unsichtbar)
+
+    def _verschiebe(self, start, i, dx):
+        """Rand rechts von Spalte i um dx verschieben.  Zusätzliche Breite kommt zuerst
+        aus freiem Platz, dann von den Spalten rechts davon; es geht nie über den
+        Rand der Liste hinaus."""
+        w = list(start)
+        avail = self._verfuegbar()
+        delta = max(self.MIN_W, start[i] + dx) - start[i]
+        if delta > 0:
+            noetig = delta - max(avail - sum(start), 0.0)
+            j = i + 1
+            while noetig > 0.01 and j < self._n_cols:
+                nimm = min(max(w[j] - self.MIN_W, 0.0), noetig)
+                w[j] -= nimm
+                noetig -= nimm
+                j += 1
+            delta -= max(noetig, 0.0)
+        w[i] = start[i] + delta
+        return w
+
+    def _drag_start(self, e, i):
+        if self._breiten is not None:
+            self._drag = {"i": i, "x0": e.x_root, "w0": list(self._breiten)}
+        return "break"
+
+    def _drag_move(self, e):
+        d = self._drag
+        if d:
+            self._breiten = self._verschiebe(d["w0"], d["i"], e.x_root - d["x0"])
+            avail = self._verfuegbar()
+            self._frac = [w / avail for w in self._breiten]
+            self._setze_spalten()
+        return "break"
+
+    def _drag_end(self, e):
+        if self._drag:
+            self._drag = None
+            self._speichere_anteile()
+        return "break"
+
+    def _standardbreiten(self):
+        self._drag = None
+        self._frac = list(self._std)
+        k = self._key()
+        if k:
+            setze_einstellung(k, "")
+        self._anwenden()
+
+    # ── Inhalt ────────────────────────────────────────────────────────────────
     def _header_row(self):
         bg = ("gray80", "gray25")
         for i, h in enumerate(self.headers):
-            lbl = ctk.CTkLabel(self, text=h,
-                               font=ctk.CTkFont(weight="bold"),
-                               fg_color=bg, corner_radius=0,
-                               anchor="w")
-            lbl.grid(row=0, column=i, sticky="nsew",
-                     padx=(0 if i else 0, 0), pady=(0, 2),
-                     ipadx=8, ipady=5)
-        # Platzhalterzellen für Aktions-Spalten im Header
-        for j in range(self._n_akt):
-            ctk.CTkLabel(self, text="", fg_color=bg,
-                         corner_radius=0, width=92
-                         ).grid(row=0, column=self._n_cols + j,
-                                sticky="nsew", pady=(0, 2))
+            lbl = self._zelle_fixieren(ctk.CTkLabel(
+                self, text=h, font=ctk.CTkFont(weight="bold"),
+                fg_color=bg, corner_radius=0, anchor="w"))
+            lbl.grid(row=0, column=i, sticky="nsew", padx=self._pad(i),
+                     pady=(0, 2), ipadx=8, ipady=5)
+            self._griff(lbl, i)
+        # Füller + Platzhalter über den Aktions-Spalten (Titelzeile durchgehend)
+        for col in [self._sp] + [self._a0 + j for j in range(self._n_akt)]:
+            self._zelle_fixieren(ctk.CTkLabel(
+                self, text="", fg_color=bg, corner_radius=0)).grid(
+                row=0, column=col, sticky="nsew", padx=self._pad(col), pady=(0, 2))
 
     def setze_daten(self, daten):
-        # Alte Zeilen entfernen (Zeile 0 = Header, bleibt)
+        # Alte Zeilen entfernen (Zeile 0 = Titelzeile, bleibt)
         for widget in self.winfo_children():
             info = widget.grid_info()
             if info and int(info.get("row", 0)) > 0:
@@ -613,17 +791,25 @@ class TabelleWidget(ctk.CTkScrollableFrame):
     def _zeile(self, row_data):
         rid   = row_data[0]
         werte = row_data[1:]
-        r     = self._zeilen_count + 1   # Zeile 0 = Header
+        r     = self._zeilen_count + 1   # Zeile 0 = Titelzeile
         self._zeilen_count += 1
         bg = ("gray95", "gray18")
 
-        for i, val in enumerate(werte):
-            lbl = ctk.CTkLabel(self, text=str(val),
-                               anchor="w", fg_color=bg,
-                               corner_radius=0)
-            lbl.grid(row=r, column=i, sticky="nsew",
-                     padx=0, pady=1, ipadx=8, ipady=5)
-            if self.on_doppelklick:
+        zellen = []
+        for i, val in enumerate(werte[:self._n_cols]):
+            lbl = self._zelle_fixieren(ctk.CTkLabel(
+                self, text=str(val), anchor="w", fg_color=bg, corner_radius=0))
+            lbl.grid(row=r, column=i, sticky="nsew", padx=self._pad(i),
+                     pady=1, ipadx=8, ipady=5)
+            zellen.append(lbl)
+        # Füller: Zeilenbalken läuft bis zu den Buttons durch
+        fueller = self._zelle_fixieren(ctk.CTkLabel(
+            self, text="", fg_color=bg, corner_radius=0))
+        fueller.grid(row=r, column=self._sp, sticky="nsew",
+                     padx=self._pad(self._sp), pady=1)
+        zellen.append(fueller)
+        if self.on_doppelklick:
+            for lbl in zellen:
                 lbl.bind("<Double-Button-1>",
                          lambda e, rid=rid: self.on_doppelklick(rid))
 
@@ -631,7 +817,7 @@ class TabelleWidget(ctk.CTkScrollableFrame):
             ctk.CTkButton(self, text=label, width=86, height=26,
                           **BTN_OUTLINE,
                           command=lambda rid=rid, fn=fn: fn(rid)
-                          ).grid(row=r, column=self._n_cols + j,
+                          ).grid(row=r, column=self._a0 + j,
                                  padx=(2, 6), pady=4, sticky="e")
 
 
@@ -739,6 +925,7 @@ class KundenSeite(ctk.CTkFrame):
             self,
             ("name","firma","ort","land","stundensatz"),
             ("Name","Firma","Ort","Land","Stundensatz"),
+            name="kunden", gewichte=(1.4, 1.7, 1.0, 1.1, 1.0),
             on_doppelklick=self._bearbeiten,
             aktionen=[("Bearbeiten",self._bearbeiten),
                       ("Löschen",   self._loeschen)])
@@ -873,6 +1060,7 @@ class PostenSeite(ctk.CTkFrame):
             self,
             ("datum","kunde","typ","beschreibung","dauer","betrag","status"),
             ("Datum","Kunde","Typ","Beschreibung","Dauer","Betrag","Status"),
+            name="posten", gewichte=(1.0, 1.4, 1.1, 3.0, 0.9, 1.1, 1.2),
             on_doppelklick=self._bearbeiten,
             aktionen=[("Bearbeiten",self._bearbeiten),
                       ("Löschen",   self._loeschen)])
@@ -1133,7 +1321,8 @@ class UebersichtSeite(ctk.CTkFrame):
         self.liste = TabelleWidget(
             self,
             ("datum","kunde","typ","beschreibung","dauer","betrag","status"),
-            ("Datum","Kunde","Typ","Beschreibung","Dauer","Betrag","Status"))
+            ("Datum","Kunde","Typ","Beschreibung","Dauer","Betrag","Status"),
+            name="uebersicht", gewichte=(1.0, 1.4, 1.1, 3.0, 0.9, 1.1, 1.2))
         self.liste.pack(fill="both", expand=True, padx=20, pady=8)
 
     def aktualisieren(self):
@@ -1200,6 +1389,7 @@ class RechnungsListeSeite(ctk.CTkFrame):
             self,
             ("nummer","datum","kunde","betrag","bezahlt","storniert","pdf"),
             ("Nummer","Datum","Kunde","Betrag (netto)","Bezahlt","Status","PDF"),
+            name="rechnungen", gewichte=(1.5, 1.15, 1.6, 1.5, 0.85, 1.0, 0.6),
             aktionen=[("PDF",         self._pdf_oeffnen),
                       ("Bezahlt ✓",   self._bezahlt_toggle),
                       ("Stornieren",  self._stornieren),
@@ -2047,7 +2237,10 @@ class AuswertungsSeite(ctk.CTkFrame):
                        "betrag","bezahlt","status")
             headers = ("Nr.","Datum","Empfänger","Ort","Land",
                        "Betrag","Bezahlt","Status")
-        self.liste = TabelleWidget(self, cols, headers)
+        gew = ((1.3, 1.1, 1.6, 1.2, 1.2, 1.2, 0.9, 1.3, 0.9, 0.8) if len(cols) == 10
+               else (1.3, 1.1, 1.7, 1.2, 1.2, 1.3, 0.9, 0.8))
+        self.liste = TabelleWidget(self, cols, headers, name="auswertung",
+                                   gewichte=gew)
         self.liste.pack(fill="both", expand=True, padx=20, pady=8)
 
     def aktualisieren(self):
@@ -2126,7 +2319,7 @@ class AuswertungsSeite(ctk.CTkFrame):
         self.liste.setze_daten(daten)
 
     def _exportieren(self):
-        if not self.liste.winfo_children()[1:]:
+        if not self.liste._zeilen_count:
             messagebox.showinfo("Hinweis","Keine Daten zum Exportieren."); return
         pfad = filedialog.asksaveasfilename(
             title="CSV speichern",
