@@ -8,7 +8,7 @@ Gehört dazu: html_pdf.py (muss im selben Ordner liegen)
 
 import customtkinter as ctk
 import tkinter
-import sqlite3, os, shutil, subprocess, json, re, urllib.request
+import sqlite3, os, shutil, subprocess, json, re, tempfile, urllib.request
 from datetime import date, datetime
 from html import escape as _esc
 from tkinter import messagebox, filedialog
@@ -421,6 +421,8 @@ STANDARD_TEMPLATE = """\
     <img src="logo.png" width="4cm" style="float:right"> einfuegen.
   - Seitenraender: @page { margin: oben rechts unten links; }
   - Das footer-Element steht auf jeder Seite ganz unten.
+  - Der QR-Code (GiroCode zum Bezahlen per Banking-App) erscheint nur bei Euro-Rechnungen
+    mit gueltiger IBAN in den Einstellungen.
   - Nicht unterstuetzt: Flexbox/Grid, Webfonts, Positionierung (siehe LIES_MICH.md).
   Mit "Vorschau" in den Einstellungen siehst du das Ergebnis sofort.
 -->
@@ -450,6 +452,8 @@ STANDARD_TEMPLATE = """\
 
   .bemerkung { margin-top: 16pt; }
   .zahlung { margin-top: 22pt; }
+  table.zahltab td { padding: 0; }
+  .qrtext { font-size: 7pt; color: #777777; }
   footer { font-size: 7.5pt; color: #777777; border-top: 0.5pt solid #cccccc; padding-top: 5pt; }
 </style>
 </head>
@@ -531,11 +535,23 @@ ich erlaube mir, folgende Leistungen in Rechnung zu stellen:</p>
 {{/hat_bemerkung}}
 
 <div class="zahlung">
-  <p>Bitte überweisen Sie den Betrag von <strong>{{gesamt_brutto}}&nbsp;{{waehrung}}</strong>
-  innerhalb von 14 Tagen auf folgendes Konto:</p>
-  <p>IBAN: {{absender_iban}}<br>
-  BIC: {{absender_bic}}<br>
-  Verwendungszweck: {{rechnung_nummer}}</p>
+<table class="zahltab" width="100%">
+  <tr>
+    <td>
+      <p>Bitte überweisen Sie den Betrag von <strong>{{gesamt_brutto}}&nbsp;{{waehrung}}</strong>
+      innerhalb von 14 Tagen auf folgendes Konto:</p>
+      <p>IBAN: {{absender_iban}}<br>
+      BIC: {{absender_bic}}<br>
+      Verwendungszweck: {{rechnung_nummer}}</p>
+    </td>
+    {{#hat_qr}}
+    <td width="3.6cm" style="text-align:center">
+      {{qr_code}}
+      <span class="qrtext">Mit der Banking-App scannen</span>
+    </td>
+    {{/hat_qr}}
+  </tr>
+</table>
 </div>
 
 <p>Mit freundlichen Grüßen,<br>
@@ -1504,6 +1520,115 @@ def _datum_de(s):
     return f"{int(m.group(3)):02d}.{int(m.group(2)):02d}.{m.group(1)}"
 
 
+def _laufnummer(nummer):
+    """Letzte Zahl der Rechnungsnummer, mindestens 3-stellig: 'RE-2026-0017' -> '017'."""
+    m = re.search(r"(\d+)\D*$", str(nummer or ""))
+    if not m:
+        return _dateiname_teil(nummer)
+    return f"{int(m.group(1)):03d}"
+
+
+def _kundenname_datei(k):
+    """Kundenname für den Dateinamen: ohne unzulässige Zeichen, höchstens 30 Zeichen."""
+    name = (k.get("name") or k.get("firma") or "") if k else ""
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", str(name))
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:30].strip(" .")
+
+
+def _rechnung_dateiname(nummer, kunde, storno=False):
+    """'017 Max Muster.pdf' (Storno: '017 Max Muster_STORNO.pdf')."""
+    lauf, name = _laufnummer(nummer), _kundenname_datei(kunde)
+    basis = f"{lauf} {name}" if name else lauf
+    return basis + ("_STORNO" if storno else "") + ".pdf"
+
+
+def _eindeutiger_pfad(pfad, rid):
+    """Hängt ' (2)', ' (3)' … an, falls die Datei zu einer ANDEREN Rechnung gehört.
+    Die eigene Datei einer Rechnung wird bei einem erneuten Export überschrieben."""
+    basis, ext = os.path.splitext(pfad)
+    kandidat, n = pfad, 1
+    while os.path.exists(kandidat):
+        with db_connect() as conn:
+            fremd = conn.execute(
+                "SELECT 1 FROM rechnungen WHERE pdf_pfad=? AND id<>?",
+                (kandidat, rid)).fetchone()
+        if not fremd:
+            break
+        n += 1
+        kandidat = f"{basis} ({n}){ext}"
+    return kandidat
+
+
+def _iban_gueltig(iban):
+    """IBAN ohne Leerzeichen (Großbuchstaben) oder None, wenn Aufbau/Prüfziffer falsch."""
+    iban = re.sub(r"\s+", "", str(iban or "")).upper()
+    if not re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}", iban):
+        return None
+    zahl = "".join(str(int(c, 36)) for c in iban[4:] + iban[:4])
+    return iban if int(zahl) % 97 == 1 else None
+
+
+def _epc_qr(absender, betrag, waehrung, nummer):
+    """Inhalt eines EPC-QR-Codes ('GiroCode') für eine SEPA-Überweisung.
+    Rückgabe: (Text oder None, Hinweis oder None).  Der EPC-Standard kennt nur Euro:
+    bei anderen Währungen gibt es bewusst keinen Code (und keinen Hinweis)."""
+    if str(waehrung).strip().upper() != "EUR":
+        return None, None
+    iban = _iban_gueltig(absender.get("iban"))
+    name = re.sub(r"[\r\n]+", " ", str(absender.get("name") or absender.get("firma") or "")).strip()
+    if not iban:
+        return None, ("QR-Code nicht erstellt: Die IBAN in den Einstellungen "
+                      "fehlt oder ist ungültig.")
+    if not name:
+        return None, "QR-Code nicht erstellt: In den Einstellungen fehlt Ihr Name."
+    if not (0.01 <= float(betrag) <= 999999999.99):
+        return None, None
+    zweck = re.sub(r"[\r\n]+", " ", str(nummer)).strip()      # Rechnungsnummer wie auf der Rechnung
+    zeilen = ["BCD", "002", "1", "SCT", "",      # Kennung, Version, UTF-8, SEPA, (BIC leer)
+              name[:70], iban, f"EUR{float(betrag):.2f}",
+              "", "", zweck[:140]]
+    return "\n".join(zeilen), None
+
+
+def _qr_png(daten, pfad, modul=12, rand=4):
+    """Schreibt den QR-Code (Fehlerkorrektur M) als PNG; nutzt den Encoder von reportlab."""
+    from reportlab.graphics.barcode.qrencoder import QRCode, QRErrorCorrectLevel
+    from PIL import Image, ImageDraw
+    qr = QRCode(None, QRErrorCorrectLevel.M)
+    qr.addData(daten)
+    qr.make()
+    n = qr.getModuleCount()
+    px = (n + 2 * rand) * modul
+    img = Image.new("L", (px, px), 255)
+    d = ImageDraw.Draw(img)
+    for zeile in range(n):
+        for spalte in range(n):
+            if qr.isDark(zeile, spalte):
+                x, y = (spalte + rand) * modul, (zeile + rand) * modul
+                d.rectangle([x, y, x + modul - 1, y + modul - 1], fill=0)
+    img.save(pfad)
+    return pfad
+
+
+def _qr_einfuegen(html):
+    """Für Templates ohne eigenen QR-Platzhalter: QR-Code rechtsbündig hinter den
+    Bankdaten (Absatz mit 'Verwendungszweck', sonst 'Bitte überweisen') einsetzen."""
+    block = ('<div class="qrcode" style="text-align:right; margin: 10pt 0 6pt 0">'
+             '{{qr_code}}<br><span style="font-size:7.5pt; color:#666666">'
+             'Mit der Banking-App scannen</span></div>\n')
+    for muster in (r"Verwendungszweck", r"Bitte\s+überweisen"):
+        m = re.search(muster, html, re.I)
+        if m:
+            ende = re.search(r"</p\s*>", html[m.end():], re.I)
+            if ende:
+                pos = m.end() + ende.end()
+                return html[:pos] + "\n" + block + html[pos:]
+    bodies = list(re.finditer(r"</body\s*>", html, re.I))
+    pos = bodies[-1].start() if bodies else len(html)
+    return html[:pos] + block + html[pos:]
+
+
 def _baue_tags(r, k, absender, posten, waehrung, ist_storniert):
     """Platzhalter-Werte für ein Template.
     r / k / posten dürfen sqlite3.Row oder dict sein.
@@ -1552,6 +1677,9 @@ def _baue_tags(r, k, absender, posten, waehrung, ist_storniert):
     brutto = netto + mwst_b
     ab = absender or {}
     bem = (r["bemerkung"] or "").strip() if "bemerkung" in r.keys() else ""
+    # QR-Code zum Bezahlen (nicht bei stornierten Rechnungen)
+    qr_text, qr_hinweis = ((None, None) if ist_storniert
+                           else _epc_qr(ab, brutto, waehrung, r["nummer"]))
 
     tags = {
         # Bedingungen
@@ -1560,8 +1688,12 @@ def _baue_tags(r, k, absender, posten, waehrung, ist_storniert):
         "hat_leistungen":    bool(leistungen),
         "hat_bemerkung":     bool(bem),
         "bemerkung":         bem,
+        "hat_qr":            bool(qr_text),
+        "qr_payload":        qr_text or "",
+        "qr_hinweis":        qr_hinweis or "",
         # Rechnung
         "rechnung_nummer":   r["nummer"],
+        "rechnung_laufnummer": _laufnummer(r["nummer"]),
         "rechnung_datum":    _datum_de(r["datum"]),
         "waehrung":          waehrung,
         "gesamt_stunden":    min_zu_hms(gesamt_min),
@@ -1704,7 +1836,7 @@ def _bemerkung_einfuegen(html):
     return html[:pos] + block + html[pos:]
 
 
-def _render_template_pdf(tmpl_name, tags, raw, pdf_pfad, titel="", parent=None):
+def _render_template_pdf_basis(tmpl_name, tags, raw, pdf_pfad, titel="", parent=None):
     """Template laden, Platzhalter füllen, PDF schreiben.  True bei Erfolg.
     Fehler im eigenen Template führen zum eingebauten Standard-Layout
     (mit deutlichem Hinweis) – eine Rechnung soll nie am Template scheitern."""
@@ -1731,6 +1863,9 @@ def _render_template_pdf(tmpl_name, tags, raw, pdf_pfad, titel="", parent=None):
     if (tags.get("hat_bemerkung")
             and not re.search(r"\{\{\s*[#^]?\s*(?:hat_)?bemerkung\s*\}\}", html)):
         html = _bemerkung_einfuegen(html)
+    if (tags.get("hat_qr")
+            and not re.search(r"\{\{\s*[#^]?\s*(?:hat_)?qr(?:_code|_pfad)?\s*\}\}", html)):
+        html = _qr_einfuegen(html)
 
     gefuellt = fill_template(html, tags, raw)
     offen    = unresolved_tags(gefuellt)
@@ -1762,6 +1897,34 @@ def _render_template_pdf(tmpl_name, tags, raw, pdf_pfad, titel="", parent=None):
         messagebox.showwarning("Hinweis zum Template",
                                "\n\n".join(hinweise), parent=parent)
     return True
+
+
+def _render_template_pdf(tmpl_name, tags, raw, pdf_pfad, titel="", parent=None):
+    """Wie _render_template_pdf_basis, stellt vorher das QR-Bild bereit (nur
+    vorübergehend in einem Temp-Ordner) und meldet Probleme mit dem QR-Code."""
+    tags, raw = dict(tags), set(raw)
+    raw.add("qr_code")
+    tags["qr_code"], tags["qr_pfad"] = "", ""
+    hinweis, tmp = tags.get("qr_hinweis") or "", None
+    if tags.get("hat_qr") and tags.get("qr_payload"):
+        try:
+            tmp = tempfile.mkdtemp(prefix="rp_qr_")
+            png = _qr_png(tags["qr_payload"], os.path.join(tmp, "qr.png"))
+            tags["qr_pfad"] = png
+            tags["qr_code"] = f'<img src="{_esc(png)}" width="3cm">'
+        except Exception as e:
+            tags["hat_qr"] = False
+            hinweis = f"QR-Code konnte nicht erstellt werden: {e}"
+    else:
+        tags["hat_qr"] = False
+    try:
+        ok = _render_template_pdf_basis(tmpl_name, tags, raw, pdf_pfad, titel, parent)
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+    if ok and hinweis:
+        messagebox.showwarning("QR-Code", hinweis, parent=parent)
+    return ok
 
 
 def _pdf_aus_rechnung(rid, tmpl_name=None, storniert_override=False, parent=None):
@@ -1807,9 +1970,8 @@ def _pdf_aus_rechnung(rid, tmpl_name=None, storniert_override=False, parent=None
 
     pdf_dir = os.path.join(APP_DIR, "rechnungen_pdf")
     os.makedirs(pdf_dir, exist_ok=True)
-    suffix = "_STORNO" if ist_storniert else ""
-    pdf_pfad = os.path.join(
-        pdf_dir, f"Rechnung_{_dateiname_teil(r['nummer'])}{suffix}.pdf")
+    pdf_pfad = _eindeutiger_pfad(
+        os.path.join(pdf_dir, _rechnung_dateiname(r["nummer"], k, ist_storniert)), rid)
     if not _render_template_pdf(tmpl_name, tags, raw, pdf_pfad,
                                 f"Rechnung {r['nummer']}", parent):
         return None
@@ -2495,13 +2657,13 @@ class EinstellungsSeite(ctk.CTkFrame):
         ctk.CTkLabel(sf,
             text="Platzhalter:  {{rechnung_nummer}} {{rechnung_datum}} {{waehrung}} {{gesamt_stunden}}\n"
                  "{{leistungen}} {{auslagen}} (fertige Tabellenzeilen)   {{leistungen_netto}} {{auslagen_summe}}\n"
-                 "{{gesamt_netto}} {{mwst_prozent}} {{mwst_betrag}} {{gesamt_brutto}} {{bemerkung}}\n"
+                 "{{gesamt_netto}} {{mwst_prozent}} {{mwst_betrag}} {{gesamt_brutto}} {{bemerkung}} {{rechnung_laufnummer}} {{qr_code}}\n"
                  "{{kunde_name}} {{kunde_firma}} {{kunde_adresse}} {{kunde_plz}} {{kunde_ort}} "
                  "{{kunde_land}} {{kunde_email}} {{kunde_stundensatz}}\n"
                  "{{absender_name}} {{absender_firma}} {{absender_adresse}} {{absender_plz}} "
                  "{{absender_ort}} {{absender_land}} {{absender_email}} {{absender_iban}} "
                  "{{absender_bic}} {{absender_steuernr}}\n"
-                 "Bedingte Teile:  {{#hat_auslagen}} … {{/hat_auslagen}}   {{#hat_leistungen}} …   {{#hat_bemerkung}} …   {{#storniert}} … {{/storniert}}\n"
+                 "Bedingte Teile:  {{#hat_auslagen}} … {{/hat_auslagen}}   {{#hat_leistungen}} …   {{#hat_bemerkung}} …   {{#hat_qr}} …   {{#storniert}} … {{/storniert}}\n"
                  "Unterstütztes HTML/CSS und weitere Tipps: siehe LIES_MICH.md, Abschnitt „Templates“.",
             text_color="gray", font=ctk.CTkFont(size=11),
             justify="left", wraplength=560).pack(fill="x", padx=4, pady=(4,8))

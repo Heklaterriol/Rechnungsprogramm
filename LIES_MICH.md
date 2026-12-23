@@ -43,7 +43,7 @@ in „Programme“ kopieren – die `.app` enthält eine Kopie des Programms.
 |---|---|
 | `daten.db` | alle Kunden, Posten, Rechnungen, Einstellungen |
 | `templates/` | Rechnungs-Templates (`.html`) und Logos |
-| `rechnungen_pdf/` | erzeugte Rechnungs-PDFs |
+| `rechnungen_pdf/` | erzeugte Rechnungs-PDFs, z. B. `017-Max Muster.pdf` |
 | `vorschau/` | Vorschau-PDFs der Templates |
 | `backups/` | automatische Sicherungen |
 | `wechselkurse.csv`, `wechselkurs_log.txt` | manuelle Kurse / Protokoll der Abrufe |
@@ -67,6 +67,34 @@ in „Programme“ kopieren – die `.app` enthält eine Kopie des Programms.
 
 Beim Erstellen wird der Inhalt jeder Rechnung (Kundendaten, Posten, Währung) festgehalten.
 Spätere Änderungen an Kunde oder Posten verändern bereits erstellte Rechnungen nicht.
+
+### Dateinamen der Rechnungen
+
+Die PDFs heißen `<Laufnummer>-<Kundenname>.pdf`, z. B. `017-Max Muster.pdf`.
+
+* **Laufnummer** = letzte Zahl der Rechnungsnummer, mindestens 3-stellig
+  (`RE-2026-0017` → `017`, `5` → `005`, `1234` → `1234`).
+* **Kundenname** = Feld „Name“ des Kunden (leer: Firma), höchstens 30 Zeichen;
+  Zeichen, die in Dateinamen nicht erlaubt sind (`/ \ : * ? " < > |`), entfallen.
+* Storno-Exporte enden auf `_STORNO`. Würden zwei Rechnungen denselben Namen bekommen,
+  wird `(2)` angehängt – es wird nie eine fremde Rechnung überschrieben.
+* Schon vorhandene PDFs behalten ihren Namen.
+
+### QR-Code zum Bezahlen
+
+Auf Rechnungen in **Euro** steht ein QR-Code (EPC-QR, auch „GiroCode“ genannt), den die
+Banking-Apps im SEPA-Raum direkt als Überweisung öffnen:
+
+| Inhalt | Quelle |
+|---|---|
+| Begünstigter | „Ihr Name“ aus den Einstellungen (leer: Firma) |
+| IBAN | IBAN aus den Einstellungen |
+| Betrag | Gesamtbetrag der Rechnung (brutto) |
+| Verwendungszweck | die Rechnungsnummer wie auf der Rechnung, z. B. „RE-2026-0049“ |
+
+Es gibt **keinen** Code bei einer anderen Währung als Euro (der Standard kennt nur Euro),
+bei stornierten Rechnungen und wenn die IBAN fehlt oder ungültig ist – dann wird die Rechnung
+trotzdem erstellt und das Programm weist auf die IBAN hin.
 
 ## Listen (Kunden, Posten, Übersicht, Rechnungen, Auswertung)
 
@@ -97,7 +125,7 @@ Platzhalter stehen in doppelten geschweiften Klammern, z. B. `{{kunde_name}}`.
 
 | Gruppe | Platzhalter |
 |---|---|
-| Rechnung | `rechnung_nummer` `rechnung_datum` `waehrung` `gesamt_stunden` `gesamt_netto` `mwst_prozent` `mwst_betrag` `gesamt_brutto` `leistungen_netto` `auslagen_summe` `bemerkung` |
+| Rechnung | `rechnung_nummer` `rechnung_datum` `waehrung` `gesamt_stunden` `gesamt_netto` `mwst_prozent` `mwst_betrag` `gesamt_brutto` `leistungen_netto` `auslagen_summe` `bemerkung` `rechnung_laufnummer` `qr_code` (fertiges Bild, 3 cm; `qr_pfad` = nur der Dateipfad für eigene Größen) |
 | Tabellenzeilen | `leistungen` (Datum, Beschreibung, Dauer, Satz, Betrag), `auslagen` (Datum, Beschreibung, Betrag) – gehören in ein `<tbody>` |
 | Kunde | `kunde_name` `kunde_firma` `kunde_adresse` `kunde_plz` `kunde_ort` `kunde_land` `kunde_email` `kunde_stundensatz` |
 | Absender | `absender_name` `absender_firma` `absender_adresse` `absender_plz` `absender_ort` `absender_land` `absender_email` `absender_iban` `absender_bic` `absender_steuernr` |
@@ -110,6 +138,7 @@ Bedingung zutrifft:
 | `hat_auslagen` | Auslagen abgerechnet werden |
 | `hat_leistungen` | Arbeiten oder Pauschalen abgerechnet werden |
 | `hat_bemerkung` | eine Bemerkung eingegeben wurde |
+| `hat_qr` | ein QR-Code erzeugt werden konnte (nur Euro, gültige IBAN, nicht storniert) |
 | `storniert` | die Rechnung storniert ist (Storno-Banner) |
 
 Mit `{{^hat_auslagen}} … {{/hat_auslagen}}` erscheint ein Block nur *ohne* Auslagen.
@@ -119,6 +148,8 @@ die Tabelle mit `{{leistungen}}` samt Überschrift und den Zeilen „Gesamtzeit�
 automatisch weggelassen. Eine Bemerkung wird automatisch vor dem Absatz „Bitte überweisen …“
 eingefügt. Wer die Stelle selbst bestimmen will, setzt `{{bemerkung}}` (am besten innerhalb von
 `{{#hat_bemerkung}} … {{/hat_bemerkung}}`) – dann greift die Automatik nicht.
+Der QR-Code wird ebenso automatisch rechtsbündig hinter den Bankdaten eingefügt, wenn das
+Template weder `{{qr_code}}` noch `{{#hat_qr}}` enthält.
 
 ### Unterstütztes HTML/CSS
 
